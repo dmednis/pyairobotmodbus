@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from modbus_connection import (
+    IllegalDataAddressError,
     ModbusError,
     ModbusExceptionError,
     ModbusTimeoutError,
@@ -21,7 +23,28 @@ from .exceptions import (
     AirobotTimeoutError,
     AirobotWriteError,
 )
-from .models import AirobotData, AirobotIdentity, ErrorFlag, OperatingMode
+from .experimental import ExperimentalControls
+from .experimental_readings import (
+    ExperimentalKey,
+    ExperimentalReading,
+    _location,
+    _reading,
+)
+from .models import (
+    AirobotData,
+    AirobotIdentity,
+    AirobotSettings,
+    AirobotSnapshot,
+    AirobotStatus,
+    AirobotVentilationReason,
+    DeviceStatusFlag,
+    ErrorFlag,
+    OperatingMode,
+    OperationStatus,
+    SettingFlag,
+    UiFlag,
+    UiFlag1,
+)
 from .registers import (
     COIL_BLOCK_1,
     COIL_BLOCK_2,
@@ -38,12 +61,20 @@ from .registers import (
     COIL_VOC_CONTROL_ENABLE,
     EXTRA_HUMIDITY_ABSENT_RAW,
     EXTRA_TEMP_ABSENT_RAW,
+    FAN_SETTINGS_BLOCK,
     IDENTITY_BLOCK,
+    IN1_SETTINGS_BLOCK,
     LIMITS,
+    PRESENCE_SETTINGS_BLOCK,
+    REG_AUTO_MAX_FAN_LEVEL,
+    REG_AUTO_MIN_FAN_LEVEL,
     REG_BOOST_TIMEOUT,
+    REG_BYPASS_MIN_FAN_LEVEL,
     REG_CO2_LEVEL,
     REG_CO2_SETPOINT,
+    REG_DEVICE_STATUS,
     REG_ERROR_FLAGS,
+    REG_EXCESS_HUMIDITY_MIN_FAN_LEVEL,
     REG_EXHAUST_AIR_HUMIDITY,
     REG_EXHAUST_AIR_TEMP,
     REG_EXTRA_HUMIDITY,
@@ -58,21 +89,29 @@ from .registers import (
     REG_FIRMWARE_VERSION,
     REG_HEAT_RECOVERY_EFFICIENCY,
     REG_HUMIDITY_SETPOINT,
+    REG_IN1_FUNCTION,
+    REG_IN1_TIMEOUT,
     REG_MAC_ADDRESS,
     REG_MANUAL_FAN_LEVEL,
+    REG_OPERATION_STATUS,
     REG_OUTSIDE_AIR_HUMIDITY,
     REG_OUTSIDE_AIR_TEMP,
     REG_OVERPRESSURE_FAN_LEVEL,
     REG_OVERPRESSURE_TIMEOUT,
     REG_PM25,
     REG_PM25_SETPOINT,
+    REG_PRESENCE_CO2_THRESHOLD,
     REG_SERIAL_NUMBER,
     REG_SERVER_CONNECTED,
+    REG_SETTING_FLAGS,
     REG_SUPPLY_AIR_HUMIDITY,
     REG_SUPPLY_AIR_TEMP,
     REG_SUPPLY_AIRFLOW,
     REG_SUPPLY_FAN_LEVEL,
     REG_SUPPLY_FAN_RPM,
+    REG_TEMPORARY_STOP_TIME,
+    REG_UI_FLAGS,
+    REG_UI_FLAGS1,
     REG_VOC,
     REG_VOC_SETPOINT,
     REG_WORKING_MODE,
@@ -88,6 +127,10 @@ from .registers import (
     SETTINGS_BLOCK_4,
     SETTINGS_BLOCK_5,
     SETTINGS_BLOCK_6,
+    STATUS_BLOCK,
+    TEMPORARY_STOP_TIME_MIN_FIRMWARE,
+    VENTILATION_REASON_BLOCK,
+    RegisterSpace,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -113,8 +156,17 @@ class AirobotModbusClient:
 
     def __init__(self, unit: ModbusUnit) -> None:
         self._unit = unit
+        self._experimental_control_lock = asyncio.Lock()
         # Airobot requires at least three seconds, even on a shared link.
         self._unit.require_timeout(3.0)
+
+    def experimental_controls(
+        self, *, acknowledge_unvalidated: bool = False
+    ) -> ExperimentalControls:
+        """Create an I/O-free gated facade sharing this client's control lock."""
+        return ExperimentalControls(
+            self, acknowledge_unvalidated=acknowledge_unvalidated
+        )
 
     @property
     def connected(self) -> bool:
@@ -220,7 +272,16 @@ class AirobotModbusClient:
         return block[reg - block_def[0]]
 
     async def async_get_data(self) -> AirobotData:
-        """Read all sensor data and settings from the device."""
+        """Read legacy data using exactly 15 requests, without optional reads.
+
+        Unknown operating-mode codes raise AirobotInvalidDataError chained from
+        ValueError, rather than leaking a bare enum-conversion error.
+        """
+        data, _ = await self._get_data_and_flags()
+        return data
+
+    async def _get_data_and_flags(self) -> tuple[AirobotData, dict[int, int]]:
+        """Acquire legacy blocks once and retain optional words already read."""
         # Batch-read all register blocks
         # 1000-series are read-only input registers (FC04)
         s1 = await self._read_input(*SENSOR_BLOCK_1)  # 1000-1011
@@ -303,7 +364,13 @@ class AirobotModbusClient:
         extract_airflow = self._at(s5, SENSOR_BLOCK_5, REG_EXTRACT_AIRFLOW)
 
         # Parse settings
-        operating_mode = OperatingMode(self._at(r1, SETTINGS_BLOCK_1, REG_WORKING_MODE))
+        operating_mode_raw = self._at(r1, SETTINGS_BLOCK_1, REG_WORKING_MODE)
+        try:
+            operating_mode = OperatingMode(operating_mode_raw)
+        except ValueError as exc:
+            raise AirobotInvalidDataError(
+                f"Unknown operating mode: {operating_mode_raw}"
+            ) from exc
         humidity_setpoint = self._at(r2, SETTINGS_BLOCK_2, REG_HUMIDITY_SETPOINT) / 10.0
         co2_setpoint = self._at(r2, SETTINGS_BLOCK_2, REG_CO2_SETPOINT)
         manual_fan_level = self._at(r2, SETTINGS_BLOCK_2, REG_MANUAL_FAN_LEVEL)
@@ -335,7 +402,7 @@ class AirobotModbusClient:
         voc_control_enabled = self._at(c4, COIL_BLOCK_4, COIL_VOC_CONTROL_ENABLE)
         pm_control_enabled = self._at(c4, COIL_BLOCK_4, COIL_PM_CONTROL_ENABLE)
 
-        return AirobotData(
+        data = AirobotData(
             firmware_version=firmware_version,
             extract_air_temp=extract_air_temp,
             supply_air_temp=supply_air_temp,
@@ -381,6 +448,186 @@ class AirobotModbusClient:
             pm_control_enabled=pm_control_enabled,
         )
 
+        return data, {
+            REG_SETTING_FLAGS: self._at(r3, SETTINGS_BLOCK_3, REG_SETTING_FLAGS),
+            REG_UI_FLAGS: self._at(r3, SETTINGS_BLOCK_3, REG_UI_FLAGS),
+            REG_UI_FLAGS1: self._at(r4, SETTINGS_BLOCK_4, REG_UI_FLAGS1),
+        }
+
+    async def _read_optional(
+        self,
+        space: RegisterSpace,
+        block: tuple[int, int],
+        addresses: tuple[int, ...],
+    ) -> dict[int, int | None]:
+        """On only 0x02, retry requested words individually; never cache misses."""
+        read = self._read_input if space is RegisterSpace.INPUT else self._read_holding
+        try:
+            registers = await read(*block)
+        except AirobotReadError as exc:
+            if not isinstance(exc.__cause__, IllegalDataAddressError):
+                raise
+            if block[1] == 1:
+                return {addresses[0]: None}
+        else:
+            return {address: registers[address - block[0]] for address in addresses}
+
+        result: dict[int, int | None] = {}
+        for address in addresses:
+            result.update(await self._read_optional(space, (address, 1), (address,)))
+        return result
+
+    async def async_get_status(self) -> AirobotStatus:
+        """Read optional 1041/1045; caller supplies mode context for reasons.
+
+        One supported block request; 0x02 falls back to these two words only.
+        No operating-mode request is made. Other errors/cancellation propagate.
+        """
+        words = await self._read_optional(
+            RegisterSpace.INPUT, STATUS_BLOCK, (REG_OPERATION_STATUS, REG_DEVICE_STATUS)
+        )
+        operation = words[REG_OPERATION_STATUS]
+        device = words[REG_DEVICE_STATUS]
+        return AirobotStatus(
+            operation_status=None if operation is None else OperationStatus(operation),
+            device_status=None if device is None else DeviceStatusFlag(device),
+            unsupported=frozenset(a for a, v in words.items() if v is None),
+        )
+
+    async def async_get_ventilation_reason(self) -> AirobotVentilationReason | None:
+        """Read 1100–1106 in one request; return None only on exception 0x02.
+
+        Firmware 548 and later supports this block. Do not retry its words
+        individually: the reason, detail and timer describe the same state.
+        """
+        try:
+            words = await self._read_input(*VENTILATION_REASON_BLOCK)
+        except AirobotReadError as exc:
+            if isinstance(exc.__cause__, IllegalDataAddressError):
+                return None
+            raise
+        return AirobotVentilationReason(
+            reason_code=words[0],
+            detail=self._combine_u32(words, 1),
+            remaining_seconds=words[3],
+            auto_driver_code=words[4],
+            requested_fan_level=words[5],
+            fan_level_cap=words[6],
+        )
+
+    async def _read_firmware_version(self) -> int:
+        (firmware,) = await self._read_input(REG_FIRMWARE_VERSION, 1)
+        return int(firmware)
+
+    async def async_get_temporary_stop_time(self) -> int | None:
+        """Read the support-started stop duration in seconds.
+
+        Return None below firmware 546, where 2084 means something else, and
+        on exception 0x02. Reads the firmware version first.
+        """
+        if await self._read_firmware_version() < TEMPORARY_STOP_TIME_MIN_FIRMWARE:
+            return None
+        address = REG_TEMPORARY_STOP_TIME
+        words = await self._read_optional(
+            RegisterSpace.HOLDING, (address, 1), (address,)
+        )
+        return words[address]
+
+    async def async_get_settings(self) -> AirobotSettings:
+        """Read optional mapped settings (six supported requests, no mode read)."""
+        return await self._get_settings({})
+
+    async def _get_settings(self, reused: dict[int, int]) -> AirobotSettings:
+        words: dict[int, int | None] = dict(reused)
+        for address in (REG_SETTING_FLAGS, REG_UI_FLAGS, REG_UI_FLAGS1):
+            if address not in words:
+                words.update(
+                    await self._read_optional(
+                        RegisterSpace.HOLDING, (address, 1), (address,)
+                    )
+                )
+        for block, addresses in (
+            (
+                FAN_SETTINGS_BLOCK,
+                (
+                    REG_BYPASS_MIN_FAN_LEVEL,
+                    REG_EXCESS_HUMIDITY_MIN_FAN_LEVEL,
+                    REG_AUTO_MAX_FAN_LEVEL,
+                    REG_AUTO_MIN_FAN_LEVEL,
+                ),
+            ),
+            (PRESENCE_SETTINGS_BLOCK, (REG_PRESENCE_CO2_THRESHOLD,)),
+            (IN1_SETTINGS_BLOCK, (REG_IN1_FUNCTION, REG_IN1_TIMEOUT)),
+        ):
+            words.update(
+                await self._read_optional(RegisterSpace.HOLDING, block, addresses)
+            )
+        setting = words[REG_SETTING_FLAGS]
+        ui = words[REG_UI_FLAGS]
+        ui1 = words[REG_UI_FLAGS1]
+        return AirobotSettings(
+            setting_flags=None if setting is None else SettingFlag(setting),
+            ui_flags=None if ui is None else UiFlag(ui),
+            ui_flags1=None if ui1 is None else UiFlag1(ui1),
+            bypass_min_fan_level=words[REG_BYPASS_MIN_FAN_LEVEL],
+            excess_humidity_min_fan_level=words[REG_EXCESS_HUMIDITY_MIN_FAN_LEVEL],
+            auto_max_fan_level=words[REG_AUTO_MAX_FAN_LEVEL],
+            auto_min_fan_level=words[REG_AUTO_MIN_FAN_LEVEL],
+            presence_co2_threshold=words[REG_PRESENCE_CO2_THRESHOLD],
+            in1_function_code=words[REG_IN1_FUNCTION],
+            in1_timeout=words[REG_IN1_TIMEOUT],
+            unsupported=frozenset(a for a, v in words.items() if v is None),
+        )
+
+    async def async_get_snapshot(
+        self, *, status: bool = True, settings: bool = True
+    ) -> AirobotSnapshot:
+        """Read base plus selected groups; 19 supported requests for both.
+
+        Observations are sequential, not atomic. Omitted groups are None.
+        Legacy-required failures remain errors, including reused flag words.
+        """
+        data, flags = await self._get_data_and_flags()
+        return AirobotSnapshot(
+            data=data,
+            status=await self.async_get_status() if status else None,
+            settings=await self._get_settings(flags) if settings else None,
+        )
+
+    async def async_get_experimental_readings(
+        self, *, keys: tuple[ExperimentalKey, ...]
+    ) -> tuple[ExperimentalReading, ...]:
+        """Read explicitly selected candidates, without writes or base/identity I/O.
+
+        Reject non-enum keys and duplicates before I/O. Return selection order;
+        acquire in space/address order, coalescing only selected adjacent words.
+        On 0x02 retry individual words. No other failure is made unsupported.
+        """
+        if any(not isinstance(key, ExperimentalKey) for key in keys):
+            raise ValueError("keys must contain ExperimentalKey members only")
+        if len(set(keys)) != len(keys):
+            raise ValueError("Duplicate experimental keys")
+        locations = {key: _location(key) for key in keys}
+        values: dict[ExperimentalKey, int | None] = {}
+        for space in RegisterSpace:
+            selected = sorted(
+                (address, key) for key, (s, address) in locations.items() if s is space
+            )
+            index = 0
+            while index < len(selected):
+                end = index + 1
+                while (
+                    end < len(selected) and selected[end][0] == selected[end - 1][0] + 1
+                ):
+                    end += 1
+                group = selected[index:end]
+                words = await self._read_optional(
+                    space, (group[0][0], len(group)), tuple(a for a, _ in group)
+                )
+                values.update((key, words[address]) for address, key in group)
+                index = end
+        return tuple(_reading(key, values[key]) for key in keys)
+
     async def async_get_identity(self) -> AirobotIdentity:
         """Read the unit's serial number and MAC address.
 
@@ -408,8 +655,8 @@ class AirobotModbusClient:
     # Writing data — holding registers
     # ------------------------------------------------------------------
 
-    async def _write_register(self, address: int, value: int) -> None:
-        """Write a single holding register with validation."""
+    @staticmethod
+    def _check_limits(address: int, value: int) -> None:
         if address in LIMITS:
             min_val, max_val = LIMITS[address]
             if not min_val <= value <= max_val:
@@ -417,6 +664,10 @@ class AirobotModbusClient:
                     f"Value {value} out of range [{min_val}, {max_val}] "
                     f"for register {address}"
                 )
+
+    async def _write_register(self, address: int, value: int) -> None:
+        """Write a single holding register with validation."""
+        self._check_limits(address, value)
         await self._execute(
             lambda: self._unit.write_register(address, value),
             action=f"writing register {address}",
@@ -470,6 +721,22 @@ class AirobotModbusClient:
     async def async_set_overpressure_timeout(self, seconds: int) -> None:
         """Set the overpressure/fireplace timeout (s). Range from LIMITS."""
         await self._write_register(REG_OVERPRESSURE_TIMEOUT, seconds)
+
+    async def async_set_temporary_stop_time(self, seconds: int) -> None:
+        """Set the support-started stop duration (60–65535 s, firmware 546+).
+
+        This changes the duration setting; it does not start a stop. Reads the
+        firmware version first and raises AirobotWriteError below 546 without
+        writing.
+        """
+        self._check_limits(REG_TEMPORARY_STOP_TIME, seconds)
+        firmware = await self._read_firmware_version()
+        if firmware < TEMPORARY_STOP_TIME_MIN_FIRMWARE:
+            raise AirobotWriteError(
+                "Temporary stop time needs firmware "
+                f"{TEMPORARY_STOP_TIME_MIN_FIRMWARE} or later; unit reports {firmware}"
+            )
+        await self._write_register(REG_TEMPORARY_STOP_TIME, seconds)
 
     async def async_set_filter_reminder_interval(self, hours: int) -> None:
         """Set the filter reminder interval, in hours. Range from LIMITS."""

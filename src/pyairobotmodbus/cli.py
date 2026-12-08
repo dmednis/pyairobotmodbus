@@ -7,13 +7,22 @@ import asyncio
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from enum import IntFlag
 from typing import Any
 
 from modbus_connection import ModbusTcpParams
 
 from .client import DEFAULT_PORT, DEFAULT_UNIT_ID, AirobotModbusClient
-from .exceptions import AirobotError, AirobotReadError
-from .models import AirobotData, AirobotIdentity, ErrorFlag, OperatingMode
+from .exceptions import AirobotError, AirobotExperimentalWriteError, AirobotReadError
+from .experimental import ExperimentalWriteOutcome
+from .experimental_readings import ExperimentalKey, ExperimentalReading
+from .models import (
+    AirobotData,
+    AirobotIdentity,
+    AirobotSnapshot,
+    ErrorFlag,
+    OperatingMode,
+)
 from .registers import (
     LIMITS,
     REG_BOOST_TIMEOUT,
@@ -56,8 +65,19 @@ def _format_data(data: AirobotData, identity: AirobotIdentity | None = None) -> 
             if name is not None:
                 errors.append(name)
 
-    extra_temp = f"{data.extra_temp}\u00b0C" if data.extra_temp is not None else "n/a"
-    extra_hum = f"{data.extra_humidity}%" if data.extra_humidity is not None else "n/a"
+    known_mask = sum(int(flag) for flag in ErrorFlag)
+    unknown = int(data.error_flags) & ~known_mask
+    if unknown:
+        errors.append(f"UNKNOWN(0x{unknown:X})")
+
+    extra_temp = (
+        f"{data.extra_temp}\u00b0C" if data.extra_temp is not None else "absent sensor"
+    )
+    extra_hum = (
+        f"{data.extra_humidity}%"
+        if data.extra_humidity is not None
+        else "absent sensor"
+    )
     hum_ctrl = "ON" if data.humidity_control_enabled else "OFF"
     voc_ctrl = "ON" if data.voc_control_enabled else "OFF"
     pm_ctrl = "ON" if data.pm_control_enabled else "OFF"
@@ -76,12 +96,12 @@ def _format_data(data: AirobotData, identity: AirobotIdentity | None = None) -> 
         f"  Operating mode:    {data.operating_mode.name}",
         f"  Power:             {'ON' if data.power_on else 'OFF'}",
         (f"  Server connected:  {'Yes' if data.server_connected else 'No'}"),
-        (f"  Working time:      {data.working_time_ms / 1000 / 3600:.1f} hours"),
+        f"  Resettable uptime: {data.working_time_ms / 1000 / 3600:.1f} hours",
         "",
         "=== Temperatures ===",
         f"  Extract air:       {data.extract_air_temp}\u00b0C",
         f"  Supply air:        {data.supply_air_temp}\u00b0C",
-        f"  Outside air:       {data.outside_air_temp}\u00b0C",
+        f"  Outside (after preheat on observed unit): {data.outside_air_temp}\u00b0C",
         f"  Exhaust air:       {data.exhaust_air_temp}\u00b0C",
         f"  Extra sensor:      {extra_temp}",
         "",
@@ -106,7 +126,7 @@ def _format_data(data: AirobotData, identity: AirobotIdentity | None = None) -> 
         f"  Extract airflow:   {data.extract_airflow} m3/h",
         "",
         "=== Heat Recovery ===",
-        f"  Efficiency:        {data.heat_recovery_efficiency}%",
+        f"  Device-reported efficiency: {data.heat_recovery_efficiency}%",
         "",
         "=== Setpoints ===",
         f"  Humidity:          {data.humidity_setpoint}% (control: {hum_ctrl})",
@@ -118,7 +138,7 @@ def _format_data(data: AirobotData, identity: AirobotIdentity | None = None) -> 
         f"  Manual fan level:  {data.manual_fan_level}",
         f"  Boost:             {boost_status} (timeout: {data.boost_timeout}s)",
         f"  Overpressure:      {op_status} (fan: {op_fan}, timeout: {op_timeout}s)",
-        f"  Bypass:            {'ON' if data.bypass_on else 'OFF'}",
+        f"  Bypass automatic:  {'ON' if data.bypass_on else 'OFF'}",
         "",
         "=== Alerts ===",
         f"  Filter alert:      {'YES' if data.filter_alert else 'No'}",
@@ -126,6 +146,134 @@ def _format_data(data: AirobotData, identity: AirobotIdentity | None = None) -> 
         f"  Errors:            {', '.join(errors) if errors else 'None'}",
     ]
     return "\n".join(lines)
+
+
+def _format_optional(value: int | bool | IntFlag | None) -> str:
+    """Keep unsupported words, raw masks and unknown bits visible."""
+    if value is None:
+        return "unsupported address"
+    if isinstance(value, bool):
+        return "ON" if value else "OFF"
+    if isinstance(value, IntFlag):
+        known_mask = sum(int(flag) for flag in type(value))
+        names = [flag.name or str(int(flag)) for flag in type(value) if flag in value]
+        unknown = int(value) & ~known_mask
+        if unknown:
+            names.append(f"UNKNOWN(0x{unknown:X})")
+        return f"raw=0x{int(value):04X} ({', '.join(names) or 'NONE'})"
+    return str(value)
+
+
+def _format_snapshot(snapshot: AirobotSnapshot) -> str:
+    """Render mapped groups separately from legacy coil-derived states."""
+    lines = ["=== Extended (sequential, not atomic) ==="]
+    status = snapshot.status
+    if status is None:
+        lines.append("Status: not requested")
+    else:
+        lines.extend(
+            [
+                f"Operation status: {_format_optional(status.operation_status)}",
+                "  Reason interpretation requires automatic mode; "
+                f"mode={snapshot.data.operating_mode.name}",
+                f"Device status: {_format_optional(status.device_status)}",
+                "Bypass electrical output (not position): "
+                f"{_format_optional(status.bypass_output)}",
+            ]
+        )
+    settings = snapshot.settings
+    if settings is None:
+        lines.append("Settings: not requested")
+    else:
+        for name in (
+            "setting_flags",
+            "ui_flags",
+            "ui_flags1",
+            "bypass_min_fan_level",
+            "excess_humidity_min_fan_level",
+            "auto_min_fan_level",
+            "auto_max_fan_level",
+            "presence_co2_threshold",
+            "in1_function_code",
+            "in1_timeout",
+            "bypass_reported_open",
+            "presence_enabled",
+            "adaptive_preheater_enabled",
+            "frost_protection_enabled",
+        ):
+            lines.append(f"{name}: {_format_optional(getattr(settings, name))}")
+        function = settings.in1_function
+        interpretation = (
+            function.name if function is not None else "unknown/unsupported"
+        )
+        lines.append(f"IN1 interpretation: {interpretation}")
+        lines.append("Presence threshold: ppm; IN1 timeout: seconds")
+        lines.append(
+            "Frost protection: app-derived enablement, NOT heater-running feedback"
+        )
+    lines.append(
+        "Mapped evidence: observed words; flag meanings partly app-derived, "
+        "not all hardware-validated"
+    )
+    return "\n".join(lines)
+
+
+def _format_readings(readings: tuple[ExperimentalReading, ...]) -> str:
+    lines = ["=== Experimental readings (unvalidated) ==="]
+    for reading in readings:
+        raw = (
+            "unsupported address"
+            if reading.raw is None
+            else " ".join(f"0x{word:04X}" for word in reading.raw)
+        )
+        lines.append(
+            f"{reading.key.value}: {reading.space.value} {reading.address}; raw={raw}"
+        )
+        lines.append(f"  Evidence: {reading.evidence}")
+        hypothesis = reading.hypothesis
+        if hypothesis is None:
+            lines.append("  Meaning/units unvalidated or unknown; no interpretation")
+        else:
+            lines.append(
+                f"  HYPOTHESIS {hypothesis.name}: "
+                f"{hypothesis.value} {hypothesis.unit} (unvalidated)"
+            )
+    return "\n".join(lines)
+
+
+def _format_outcome(outcome: ExperimentalWriteOutcome) -> str:
+    lines = [f"{outcome.control}: {outcome.state.value}; evidence={outcome.evidence}"]
+    for requested in outcome.requested:
+        lines.append(
+            f"Requested {requested.space.value} {requested.address}={requested.value}"
+        )
+    for step in outcome.steps:
+        lines.append(
+            f"Step {step.requested.space.value} {step.requested.address}: "
+            f"attempted={step.attempted}, ACK={step.acknowledged}, "
+            f"observed={step.observed}, state={step.state.value}"
+        )
+    lines.append(
+        "Readback is not physical/persistence validation. "
+        "Mismatch may reflect delayed apply, clamping or concurrent changes."
+    )
+    lines.append(
+        "Timeout/cancellation may leave applied or partial state; "
+        "no library retry or rollback."
+    )
+    return "\n".join(lines)
+
+
+async def _read_display(
+    client: AirobotModbusClient,
+    *,
+    extended: bool,
+    identity: AirobotIdentity | None = None,
+) -> str:
+    if extended:
+        snapshot = await client.async_get_snapshot()
+        return _format_data(snapshot.data, identity) + "\n" + _format_snapshot(snapshot)
+    return _format_data(await client.async_get_data(), identity)
 
 
 # Each entry: (method_name, converter | None, description)
@@ -246,8 +394,15 @@ async def _read_identity(client: AirobotModbusClient) -> AirobotIdentity | None:
 
 async def _cmd_read(args: argparse.Namespace) -> None:
     async with _open_client(args) as client:
-        data = await client.async_get_data()
-        print(_format_data(data, await _read_identity(client)))
+        # Keep the legacy data-before-identity request order.
+        if getattr(args, "extended", False):
+            snapshot = await client.async_get_snapshot()
+            display = _format_data(snapshot.data, await _read_identity(client))
+            display += "\n" + _format_snapshot(snapshot)
+        else:
+            data = await client.async_get_data()
+            display = _format_data(data, await _read_identity(client))
+        print(display)
 
 
 async def _cmd_set(args: argparse.Namespace) -> None:
@@ -275,14 +430,79 @@ async def _cmd_monitor(args: argparse.Namespace) -> None:
         identity = await _read_identity(client)
         try:
             while True:
-                data = await client.async_get_data()
+                display = await _read_display(
+                    client, extended=getattr(args, "extended", False), identity=identity
+                )
                 # Clear screen
                 print("\033[2J\033[H", end="")
-                print(_format_data(data, identity))
+                print(display)
                 print(f"\nRefreshing every {args.interval}s... (Ctrl+C to stop)")
                 await asyncio.sleep(args.interval)
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\nStopped.")
+
+
+EXPERIMENTAL_SETTERS: dict[str, tuple[str, _Converter, str]] = {
+    "bypass_min_fan_level": ("async_set_bypass_min_fan_level", int, "1-10"),
+    "excess_humidity_min_fan_level": (
+        "async_set_excess_humidity_min_fan_level",
+        int,
+        "1-10",
+    ),
+    "presence_co2_threshold": ("async_set_presence_co2_threshold", int, "450-2000 ppm"),
+    "in1_function": ("async_set_in1_function", int, "0-3"),
+    "in1_timeout": ("async_set_in1_timeout", int, "900|1800|2700 seconds"),
+    "presence_enabled": ("async_set_presence_enabled", _parse_bool, "on|off"),
+    "adaptive_preheater_enabled": (
+        "async_set_adaptive_preheater_enabled",
+        _parse_bool,
+        "on|off; may cause light flicker",
+    ),
+}
+
+
+async def _cmd_experimental_read(args: argparse.Namespace) -> None:
+    keys = tuple(ExperimentalKey(key) for key in args.keys)
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate experimental keys")
+    async with _open_client(args) as client:
+        print(_format_readings(await client.async_get_experimental_readings(keys=keys)))
+
+
+async def _cmd_experimental_set(args: argparse.Namespace) -> None:
+    if args.acknowledge_unvalidated is not True:
+        raise ValueError("--acknowledge-unvalidated is required")
+    if args.control == "auto_fan_limits":
+        if args.value is not None:
+            raise ValueError(
+                "auto_fan_limits takes --minimum and/or --maximum, "
+                "not a positional value"
+            )
+        if args.minimum is None and args.maximum is None:
+            raise ValueError("Provide --minimum and/or --maximum")
+    elif args.minimum is not None or args.maximum is not None:
+        raise ValueError("--minimum/--maximum apply only to auto_fan_limits")
+    elif args.value is None:
+        raise ValueError("Provide a value")
+    print(
+        "UNVALIDATED writes; bounds are conservative client policies, "
+        "NOT manufacturer limits."
+    )
+    print(
+        "Adaptive preheater may cause light flicker. "
+        "No physical behavior or persistence guarantee."
+    )
+    async with _open_client(args) as client:
+        controls = client.experimental_controls(acknowledge_unvalidated=True)
+        if args.control == "auto_fan_limits":
+            outcome = await controls.async_set_auto_fan_limits(
+                minimum=args.minimum, maximum=args.maximum
+            )
+        else:
+            method_name, converter, _ = EXPERIMENTAL_SETTERS[args.control]
+            assert args.value is not None  # Required above before opening the client.
+            outcome = await getattr(controls, method_name)(converter(args.value))
+        print(_format_outcome(outcome))
 
 
 def main() -> None:
@@ -301,6 +521,9 @@ def main() -> None:
     # read
     p_read = sub.add_parser("read", help="Read and display all device data")
     p_read.add_argument("host", help="Device IP address")
+    p_read.add_argument(
+        "--extended", action="store_true", help="Include mapped status/settings"
+    )
 
     # set
     p_set = sub.add_parser("set", help="Set a device parameter")
@@ -312,10 +535,43 @@ def main() -> None:
     p_monitor = sub.add_parser("monitor", help="Continuously monitor device data")
     p_monitor.add_argument("host", help="Device IP address")
     p_monitor.add_argument(
+        "--extended", action="store_true", help="Include mapped status/settings"
+    )
+    p_monitor.add_argument(
         "--interval",
         type=int,
         default=5,
         help="Polling interval in seconds (default: 5)",
+    )
+
+    p_exp_read = sub.add_parser(
+        "experimental-read", help="Read explicitly selected unvalidated keys"
+    )
+    p_exp_read.add_argument("host", help="Device IP address")
+    p_exp_read.add_argument(
+        "keys", nargs="+", choices=[key.value for key in ExperimentalKey]
+    )
+
+    policies = "; ".join(
+        f"{name}: {entry[2]}" for name, entry in EXPERIMENTAL_SETTERS.items()
+    )
+    p_exp_set = sub.add_parser(
+        "experimental-set",
+        help="Named unvalidated configuration only",
+        description="Conservative client policies, NOT manufacturer limits. "
+        + policies
+        + "; auto_fan_limits: 1-10, minimum <= maximum; "
+        "omitted side is freshly read/preserved",
+    )
+    p_exp_set.add_argument("host", help="Device IP address")
+    p_exp_set.add_argument(
+        "control", choices=[*EXPERIMENTAL_SETTERS, "auto_fan_limits"]
+    )
+    p_exp_set.add_argument("value", nargs="?")
+    p_exp_set.add_argument("--minimum", type=int)
+    p_exp_set.add_argument("--maximum", type=int)
+    p_exp_set.add_argument(
+        "--acknowledge-unvalidated", action="store_true", required=True
     )
 
     args = parser.parse_args()
@@ -331,8 +587,16 @@ def main() -> None:
             asyncio.run(_cmd_set(args))
         elif args.command == "monitor":
             asyncio.run(_cmd_monitor(args))
+        elif args.command == "experimental-read":
+            asyncio.run(_cmd_experimental_read(args))
+        elif args.command == "experimental-set":
+            asyncio.run(_cmd_experimental_set(args))
     except KeyboardInterrupt:
         pass
+    except AirobotExperimentalWriteError as exc:
+        print(_format_outcome(exc.outcome), file=sys.stderr)
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     except AirobotError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
