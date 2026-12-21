@@ -3,8 +3,18 @@
 Register addresses and metadata based on the Airobot VU Modbus specification.
 """
 
+from enum import StrEnum
+
+
+class RegisterSpace(StrEnum):
+    """Register spaces read as 16-bit words."""
+
+    INPUT = "input"
+    HOLDING = "holding"
+
+
 # ---------------------------------------------------------------------------
-# Read-only holding registers (FC03) — sensor data and status
+# Read-only input registers (FC04) — sensor data and status
 # ---------------------------------------------------------------------------
 
 REG_FIRMWARE_VERSION = 1000
@@ -39,6 +49,7 @@ SENSOR_BLOCK_2 = (1014, 6)  # 1014-1019: fan levels, RPMs, working time
 SENSOR_BLOCK_3 = (1026, 4)  # 1026-1029: errors, server connected, VOC
 SENSOR_BLOCK_4 = (1031, 4)  # 1031-1034: PM2.5, heat recovery
 SENSOR_BLOCK_5 = (1051, 2)  # 1051-1052: airflow
+VENTILATION_REASON_BLOCK = (1100, 7)  # One FC04 request, firmware 548+
 
 # ---------------------------------------------------------------------------
 # Identity input registers (FC04). The manufacturer specification does not
@@ -66,14 +77,35 @@ REG_HUMIDITY_SETPOINT = 2003
 REG_CO2_SETPOINT = 2004
 REG_MANUAL_FAN_LEVEL = 2005
 REG_OVERPRESSURE_FAN_LEVEL = 2007
-# 2009 settings flags, 2014/2015 UI flags are read within the blocks below but
-# not exposed — the equivalent coil states (4000-series) are read directly.
+REG_SETTING_FLAGS = 2009
+REG_UI_FLAGS = 2014
+REG_UI_FLAGS1 = 2015
+# Existing coil-derived states remain authoritative over these raw words.
 REG_BOOST_TIMEOUT = 2010  # 32-bit, spans 2010-2011, seconds
 REG_OVERPRESSURE_TIMEOUT = 2012  # 32-bit, spans 2012-2013, seconds
 REG_FILTER_REMINDER_INTERVAL = 2017  # hours
 REG_FILTER_REMINDER_ELAPSED = 2018
 REG_VOC_SETPOINT = 2034
 REG_PM25_SETPOINT = 2064
+REG_TEMPORARY_STOP_TIME = 2084  # seconds
+# 2084 holds an unrelated word on older firmware, so its API checks this first.
+TEMPORARY_STOP_TIME_MIN_FIRMWARE = 546
+
+# Observed optional mappings; readability does not establish write support.
+REG_OPERATION_STATUS = 1041
+REG_DEVICE_STATUS = 1045
+REG_BYPASS_MIN_FAN_LEVEL = 2021
+REG_EXCESS_HUMIDITY_MIN_FAN_LEVEL = 2022
+REG_AUTO_MAX_FAN_LEVEL = 2023
+REG_AUTO_MIN_FAN_LEVEL = 2025
+REG_PRESENCE_CO2_THRESHOLD = 2054
+REG_IN1_FUNCTION = 2075
+REG_IN1_TIMEOUT = 2076
+
+STATUS_BLOCK = (1041, 5)
+FAN_SETTINGS_BLOCK = (2021, 5)
+PRESENCE_SETTINGS_BLOCK = (2054, 1)
+IN1_SETTINGS_BLOCK = (2075, 2)
 
 # Settings read block
 SETTINGS_BLOCK_1 = (2000, 1)  # 2000: working mode
@@ -120,6 +152,7 @@ LIMITS: dict[int, tuple[int, int]] = {
     REG_OVERPRESSURE_TIMEOUT: (180, 3600),
     REG_FILTER_REMINDER_INTERVAL: (720, 8760),
     REG_FILTER_REMINDER_ELAPSED: (0, 65535),
-    REG_VOC_SETPOINT: (0, 500),
-    REG_PM25_SETPOINT: (0, 999),
+    REG_VOC_SETPOINT: (150, 500),
+    REG_PM25_SETPOINT: (10, 500),
+    REG_TEMPORARY_STOP_TIME: (60, 65535),
 }

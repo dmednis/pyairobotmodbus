@@ -330,6 +330,37 @@ class TestWriteData:
         assert writes == [event]
 
     @pytest.mark.parametrize(
+        ("setter", "address", "minimum", "maximum"),
+        [
+            (AirobotModbusClient.async_set_voc_setpoint, 2034, 150, 500),
+            (AirobotModbusClient.async_set_pm25_setpoint, 2064, 10, 500),
+        ],
+    )
+    async def test_spec_setpoint_boundaries(
+        self,
+        client: AirobotModbusClient,
+        mock_modbus_unit: MockModbusUnit,
+        writes: list[WriteEvent],
+        setter: Callable[[AirobotModbusClient, int], Awaitable[None]],
+        address: int,
+        minimum: int,
+        maximum: int,
+    ) -> None:
+        mock_modbus_unit.holding.update({address: [minimum]})
+
+        for value in (minimum - 1, maximum + 1):
+            with pytest.raises(AirobotWriteError, match="out of range"):
+                await setter(client, value)
+        assert writes == []
+
+        await setter(client, minimum)
+        await setter(client, maximum)
+        assert writes == [
+            WriteEvent("holding", address, [minimum], 0x06),
+            WriteEvent("holding", address, [maximum], 0x06),
+        ]
+
+    @pytest.mark.parametrize(
         "call",
         [
             pytest.param(lambda c: c.async_set_fan_speed(15), id="fan_speed"),

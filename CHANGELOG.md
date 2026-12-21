@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - Unreleased
+
+### Added
+- Frozen status/settings/combined snapshots with partial optional-address support,
+  raw unknown flags/codes, and a 19-request supported combined polling path.
+- Twenty explicitly selected raw-first experimental readings with evidence and
+  named unvalidated hypotheses, excluding identity/network/unknown text records.
+- Eight acknowledged named experimental configuration controls with conservative
+  client policies (not manufacturer limits), a shared client lock, fresh optional-sided
+  auto limits, same-address readback and structured success/error/partial outcomes.
+- CLI `read`/`monitor --extended`, `experimental-read` selected keys and acknowledged
+  `experimental-set` named controls, including raw/evidence/unsupported/outcome display.
+- Sanitized register/functionality reference, protected/unmapped inventory, scoped
+  evidence, consumer scheduling example and error meanings for bits 12–17 and 27–31
+  (EXT_SENSOR1/2, EXT_NTC1/2, EXT_WD_RESET), per the 2026-11-12 specification.
+- Opt-in read of the ventilation reason block (1100–1106, firmware 548+) and
+  read/write access to the support-started temporary-stop duration (2084). The 2084
+  methods check for firmware 546+ first, because older firmware answers that address
+  with an unrelated word. Neither changes existing polling.
+- Operation-status (1041) and device-status (1045) bit names follow Airobot app 3.18:
+  `COMMISSION_MODE` is bit 10, `FAN_ON_FIX_VOLTAGE` bit 10 and `LCD_CONNECTED` bit 11.
+  Bit 9 of both is unnamed. These positions are app-derived, not hardware-verified.
+
+### Changed
+- **Breaking:** `async_set_voc_setpoint()` and `async_set_pm25_setpoint()` enforce
+  the 2026-11-12 specification's ranges and raise `AirobotWriteError` outside them:
+  VOC 150–500 (1.0 accepted 0–500) and PM2.5 10–500 µg/m³ (1.0 accepted 0–999).
+  Reads are unchanged.
+
+### Fixed
+- Unknown nonzero fault masks no longer display as no errors in the CLI.
+- Unexpected operating-mode decoding raises `AirobotInvalidDataError` chained from
+  `ValueError` rather than leaking a bare `ValueError`.
+- Presentation distinguishes bypass automatic enable, reported-open state and
+  electrical output; labels resettable uptime, after-preheat temperature and
+  device-reported efficiency accurately. Removed unexplained observed README constants.
+
+### Compatibility and validation
+- Legacy `AirobotData`, exact 15-request `async_get_data()` path, existing setter
+  signatures, CLI defaults and optional-backend install hints are retained.
+- Full SemVer covers experimental public shapes. Experimental denotes uncertain
+  semantics/hardware support, not permission for silent breaking changes.
+- Undocumented writes remain **unvalidated on hardware**. Mock/localhost tests do not
+  establish device ranges, physical behavior, persistence or cross-firmware support.
+  There is no library retry/rollback or device-atomicity guarantee. Backend retry
+  observations at 4.12.3 are limited to documented localhost scenarios.
+- No arbitrary address writer, dump/diff/discover, new service/reset/calibration
+  command, HA entities or HA platform changes. No publication performed.
+
 ## [1.0.0] - 2026-10-02
 
 ### Changed
